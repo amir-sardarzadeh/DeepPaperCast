@@ -37,7 +37,7 @@ The default workflow uses OpenAI for writing and Grok for speech. Grok uses Ara 
 python -m podcast --pdf "your-paper.pdf" --episode-name "Your Episode"
 ```
 
-`Default` is a concise overview. `Medium` gives the method and evidence more room. `High` builds one episode across three sections covering the problem, method, and results. Set `--dialogue-turns` to tune the approximate length. The prompts live in `podcast/prompts.py`.
+`Default` targets an 8-minute overview, `Medium` an 18-minute walkthrough, and `High` a 48-minute tutorial. High teaches the background, the prior approaches, the method, the derivation, the implementation, the results, and the limitations in seven sections. It checks each section's spoken word count before saving the transcript. Set `--minutes` for a different target and `--dialogue-turns` for the approximate number of spoken turns. The final runtime depends on the voices and delivery settings. The prompts live in `podcast/prompts.py`.
 
 ## Edit or rebuild audio
 

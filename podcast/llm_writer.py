@@ -590,15 +590,18 @@ def _write_section(
     paper_text: str,
     focus: str,
     turn_target: int,
+    word_target: int,
     max_output_tokens: int,
     thinking_budget_tokens: int,
     temperature: float,
     logger: logging.Logger,
     previous_lines: list[str],
 ) -> list[str]:
+    minimum_words = word_target * 9 // 10
     prompt = (
         f"Paper title: {paper_name}\n"
-        f"Aim for about {turn_target} spoken turns, roughly 25 to 40 words per turn on average.\n"
+        f"Target {word_target} spoken words in this section, with at least {minimum_words} spoken words "
+        f"and about {turn_target} host turns. Use the available time to teach in detail.\n"
         f"\n{focus}\n"
     )
     if previous_lines:
@@ -619,12 +622,18 @@ def _write_section(
             turns = parse_turns(raw, strict=True)
             if len(turns) < max(4, turn_target // 2) or len({turn.speaker for turn in turns}) < 2:
                 raise DialogueFormatError("The draft needs a complete exchange between both hosts.")
+            words = sum(len(turn.text.split()) for turn in turns)
+            if words < minimum_words:
+                raise DialogueFormatError(f"The section has {words} spoken words. It needs at least {minimum_words}.")
             return [turn.as_line() for turn in turns]
         except DialogueFormatError as exc:
             if attempt:
                 raise LLMWriterError(f"The writer returned invalid dialogue. {exc}") from exc
-            logger.warning("Retrying the section after a dialogue format issue. %s", exc)
-            correction = "\nReturn the entire section with both hosts and one labeled turn per line."
+            logger.warning("Retrying the section. %s", exc)
+            correction = (
+                f"\nThe previous draft needs revision. {exc} Return the complete section. "
+                "Use substantive examples or intermediate explanations to meet the requested length."
+            )
     raise AssertionError("The writer retry loop must return or raise.")
 
 
@@ -644,6 +653,7 @@ def generate_dialogue_text(
     max_input_chars: int,
     chunk_size: int,
     logger: logging.Logger,
+    word_target: int | None = None,
 ) -> str:
     """Generate normalized Host A/B dialogue text."""
     detail = detail_level.strip().lower()
@@ -678,24 +688,27 @@ def generate_dialogue_text(
     if per_section_thinking < 1024:
         per_section_thinking = 0
 
+    target_words = word_target if word_target is not None else dialogue_turns * 35
     lines: list[str] = []
     for index, (share, focus) in enumerate(sections, start=1):
         turn_target = max(4, round(dialogue_turns * share / 100))
-        logger.info("Writing section %d/%d with about %d turns.", index, len(sections), turn_target)
-        lines.extend(
-            _write_section(
-                client=client,
-                paper_name=paper_name,
-                paper_text=llm_input,
-                focus=focus,
-                turn_target=turn_target,
-                max_output_tokens=per_section_output,
-                thinking_budget_tokens=per_section_thinking,
-                temperature=temperature,
-                logger=logger,
-                previous_lines=lines,
-            )
+        section_words = round(target_words * share / 100)
+        logger.info("Writing section %d/%d with about %d words.", index, len(sections), section_words)
+        section = _write_section(
+            client=client,
+            paper_name=paper_name,
+            paper_text=llm_input,
+            focus=focus,
+            turn_target=turn_target,
+            word_target=section_words,
+            max_output_tokens=per_section_output,
+            thinking_budget_tokens=per_section_thinking,
+            temperature=temperature,
+            logger=logger,
+            previous_lines=lines,
         )
+        logger.info("Section %d spans turns %d–%d.", index, len(lines) + 1, len(lines) + len(section))
+        lines.extend(section)
 
     return "\n".join(lines)
 
@@ -728,6 +741,7 @@ def generate_dialogue_file_from_text(
     max_input_chars: int,
     chunk_size: int,
     logger: logging.Logger,
+    word_target: int | None = None,
 ) -> Path:
     """Generate and save dialogue file from already extracted paper text."""
     dialogue_text = generate_dialogue_text(
@@ -745,6 +759,7 @@ def generate_dialogue_file_from_text(
         max_input_chars=max_input_chars,
         chunk_size=chunk_size,
         logger=logger,
+        word_target=word_target,
     )
     path = save_dialogue_text(dialogue_text=dialogue_text, output_dir=output_dir, paper_name=paper_name)
     logger.info("Dialogue file saved: %s", path)

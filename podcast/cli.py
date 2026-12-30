@@ -23,6 +23,7 @@ from .llm_writer import (
     save_dialogue_text,
 )
 from .paths import PROJECT_ROOT, find_key_file, find_paper, lock_episode
+from .prompts import HIGH_ACTS
 from .tts_audio import TTSAudioError, synthesize_audio_from_dialogue
 
 # Model limits used for budgeting. Explicit model IDs and budget overrides are still accepted.
@@ -36,10 +37,11 @@ MODEL_LIMITS = {
     "gpt-4o-latest": (128_000, 16_384, False),
 }
 DETAIL_SETTINGS = {
-    "Default": (24, 12_000),
-    "Medium": (36, 20_000),
-    "High": (48, 36_000),
+    "Default": (8, 24, 12_000),
+    "Medium": (18, 42, 24_000),
+    "High": (48, 96, 105_000),
 }
+SPOKEN_WORDS_PER_MINUTE = 170
 VOICE_DEFAULTS = {
     "grok": ("grok-tts", "ara", "eve"),
     "openai": ("gpt-4o-mini-tts", "echo", "nova"),
@@ -61,7 +63,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--final-root", type=Path, default=Path("Final"), help="Episode output folder")
     parser.add_argument("--llm-base-url", help="Optional OpenAI-compatible base URL")
     parser.add_argument("--temperature", type=float, default=0.7)
-    parser.add_argument("--dialogue-turns", type=int, help="Approximate number of spoken turns")
+    parser.add_argument("--minutes", type=int, help="Target minutes for a generated script (High defaults to 48)")
+    parser.add_argument("--dialogue-turns", type=int, help="Approximate turn count within the target duration")
     parser.add_argument("--max-input-chars", type=int, default=300000)
     parser.add_argument("--chunk-size", type=int, default=12000)
     parser.add_argument("--max-output-tokens", type=int, help="Total writer output budget")
@@ -77,7 +80,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--emotion-thinking-budget", type=int, default=2048)
     parser.add_argument("--skip-tts", action="store_true", help="Save only the transcript")
     args = parser.parse_args(argv)
-    for field, minimum in (("dialogue_turns", 4), ("max_output_tokens", 768), ("thinking_budget", 0), ("tts_workers", 1)):
+    for field, minimum in (
+        ("minutes", 3), ("dialogue_turns", 4), ("max_output_tokens", 768), ("thinking_budget", 0), ("tts_workers", 1)
+    ):
         value = getattr(args, field)
         if value is not None and value < minimum:
             parser.error(f"--{field.replace('_', '-')} must be at least {minimum}")
@@ -143,16 +148,23 @@ def _write_episode(
     fallback = (200_000, 128_000, True) if provider == "anthropic" else (128_000, 16_384, False)
     profile_id = "gpt-5.5" if model.startswith("gpt-5.5-") else model.lower()
     context_window, output_cap, supports_thinking = MODEL_LIMITS.get(profile_id, fallback)
-    default_turns, default_output = DETAIL_SETTINGS[args.detail_level]
+    default_minutes, default_turns, default_output = DETAIL_SETTINGS[args.detail_level]
+    minutes = args.minutes or default_minutes
+    word_target = minutes * SPOKEN_WORDS_PER_MINUTE
     max_input_chars = max(5000, args.max_input_chars)
     input_tokens = estimate_tokens_from_text(paper_text[:max_input_chars], model)
-    available = max(768, context_window - input_tokens - max(1500, context_window // 30))
-    max_output = min(args.max_output_tokens or default_output, output_cap, available)
+    section_count = len(HIGH_ACTS) if args.detail_level == "High" else 1
+    continuity_tokens = round(word_target * 1.6) if section_count > 1 else 0
+    available = max(768, context_window - input_tokens - continuity_tokens - max(1500, context_window // 30))
+    max_output = min(args.max_output_tokens or default_output, section_count * min(output_cap, available))
     thinking = args.thinking_budget
     if thinking is None:
         thinking = max_output // 2 if supports_thinking else 0
 
-    logger.info("Writer model %s, detail %s, output budget %d.", model, args.detail_level, max_output)
+    logger.info(
+        "Writer model %s, detail %s, target %d minutes (%d words), output budget %d.",
+        model, args.detail_level, minutes, word_target, max_output,
+    )
     return generate_dialogue_file_from_text(
         paper_name=paper_name,
         paper_text=paper_text,
@@ -164,11 +176,12 @@ def _write_episode(
         detail_level=args.detail_level,
         max_output_tokens=max_output,
         thinking_budget_tokens=thinking,
-        dialogue_turns=args.dialogue_turns or default_turns,
+        dialogue_turns=args.dialogue_turns or max(4, round(default_turns * minutes / default_minutes)),
         temperature=args.temperature,
         max_input_chars=max_input_chars,
         chunk_size=max(2000, args.chunk_size),
         logger=logger,
+        word_target=word_target,
     )
 
 
