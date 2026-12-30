@@ -1,0 +1,2 @@
+# Copy to apit.txt in this folder for Claude text generation and delivery tags.
+ANTHROPIC_API_KEY=your_anthropic_key

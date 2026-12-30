@@ -1,0 +1,2 @@
+# Copy to xapi.txt in this folder.
+XAI_API_KEY=your_xai_key

@@ -1,0 +1,2 @@
+# Copy to apiv.txt in this folder for OpenAI text generation and speech.
+OPENAI_API_KEY=your_openai_key

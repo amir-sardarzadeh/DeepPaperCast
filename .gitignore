@@ -9,10 +9,14 @@ __pycache__/
 apit.txt
 apiv.txt
 api.txt
+xapi.txt
+.env
 
 # Logs
 logs/
 *.log
+/.local/
+/tmp/
 
 # Generated audio artifacts
 *.mp3

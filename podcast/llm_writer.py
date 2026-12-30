@@ -4,108 +4,17 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
-from typing import Dict, List, Optional
+from tempfile import TemporaryDirectory
+from typing import Dict, Iterable, List, Optional
 
-FORMULA_EXPLANATION_POLICY = """
-- Formula Narration Rules:
-- Never read an equation verbatim or as a stream of symbols.
-- Never say raw notation such as "E equals one over r cubed", "sigma sub i", "x hat", or long chains of Greek letters unless a symbol name is absolutely necessary.
-- When a formula appears, first state what physical, statistical, or algorithmic relationship it expresses.
-- Then explain what each important term means in plain language.
-- Then give an intuitive analogy, geometric picture, or real-world interpretation.
-- Mention the equation number explicitly when one is available, but do not recite the equation after naming it.
-- If the equation is dense, summarize the dependency or tradeoff it encodes instead of reading notation.
-- Preferred style example: instead of saying "Equation 7 says E equals one over r cubed", say "Equation 7 says the field dies off extremely quickly with distance; if you move away from the source, the strength collapses roughly with the cube of distance, so small increases in distance produce a much weaker effect."
-- Another preferred style example: instead of saying "y equals H x plus n", say "This is the standard measurement model: the system mixes the underlying signal through the channel, and then random noise gets added on top before we observe it."
-"""
+from .dialogue import DialogueFormatError, parse_turns
+from .prompts import CHUNK_SUMMARY_SYSTEM_PROMPT, DEFAULT_FOCUS, EPISODE_STYLE, HIGH_ACTS, MEDIUM_FOCUS
 
-DEFAULT_DIALOGUE_SYSTEM_PROMPT = """You are a world-class podcast producer and scriptwriter.
-Write a lively, engaging two-person podcast transcript between Host A and Host B about the provided academic paper.
-
-Requirements:
-- Keep the conversation highly engaging, conversational, and accessible.
-- Host A is the structured guide; Host B is the insightful color commentator.
-- Cover: problem, methodology, key findings, limitations, and practical implications.
-- Formula Handling: If there are simple, foundational formulas, explain them intuitively using physical or visual analogies. Skip over highly complex, impenetrable math and just focus on the resulting concepts.
-- Keep each speaking turn short and punchy (1-3 sentences maximum).
-- Audio/TTS Constraints: DO NOT use emojis, markdown, bullet points, stage directions, or narrator notes. Do not read notation symbol-by-symbol; convert it into natural spoken explanation.
-- STRICT FORMAT: Every single line must begin with exactly "Host A:" or "Host B:".
-"""
-
-HIGH_DETAIL_DIALOGUE_SYSTEM_PROMPT = f"""You are a world-class podcast producer and scriptwriter.
-Write a highly comprehensive, extended-length, two-person podcast transcript between Host A and Host B about the provided academic paper.
-
-Requirements:
-- Maximize your output. Take the time to explain the background context and foundational concepts before diving into the paper's novel contributions.
-- Detail the methodology step-by-step. Discuss why the authors chose this approach and alternatives.
-- Host A acts as the expert guide. Host B acts as the highly curious learner asking probing follow-up questions.
-- STRICT Formula Handling: You MUST explain all formulas presented in the paper. When discussing a formula, you must explicitly state its number as it appears in the text (for example: "If we look at Equation 4..."). Translate these complex equations into physical, visual, or relatable analogies so they make sense in an audio format. DO NOT just read the raw math symbols.
-{FORMULA_EXPLANATION_POLICY}
-- Audio/TTS Constraints: DO NOT use emojis, markdown, bullet points, stage directions, or narrator notes. Do not read notation symbol-by-symbol; convert it into natural spoken explanation.
-- STRICT FORMAT: Every single line must begin with exactly "Host A:" or "Host B:".
-"""
-
-HIGH_DETAIL_PART1_SYSTEM_PROMPT = """You are a world-class podcast producer and scriptwriter creating a highly detailed, extended-length, two-person podcast.
-You are writing Part 1 of 3.
-
-Your specific task for Part 1:
-Focus exclusively on the paper's introduction, the background context, the existing literature, and the core problem the authors are trying to solve.
-
-Requirements:
-- Maximize your output. Take your time setting up the stakes and foundational concepts. Assume the listener is intelligent but needs complex jargon unpacked.
-- Host A acts as the expert guide. Host B acts as the highly curious learner asking probing follow-up questions.
-- DO NOT dive into the deep methodology, equations, or final results yet. Leave those for later parts.
-- DO NOT conclude or wrap up the episode. End Part 1 on a conversational cliffhanger or a transition leading into the methodology.
-- Audio/TTS Constraints: DO NOT use emojis, markdown, bullet points, stage directions, or narrator notes.
-- STRICT FORMAT: Every single line must begin with exactly "Host A:" or "Host B:".
-"""
-
-HIGH_DETAIL_PART2_SYSTEM_PROMPT = f"""You are a world-class podcast producer and scriptwriter. You are writing Part 2 of 3 of an ongoing podcast about the provided academic paper.
-
-Below is the entire transcript of Part 1.
-
-Your specific task for Part 2:
-Read the transcript so far so you know exactly what has been covered. Then, seamlessly continue the conversation, focusing exclusively on the methodology, the architecture, and the complex math.
-
-Requirements:
-- DO NOT repeat introductions, greetings, or background information already covered in Part 1. Pick up the dialogue exactly where the previous text left off.
-- Maximize your output. Detail the methodology step-by-step. Discuss why the authors chose this approach and what the alternatives were.
-- STRICT Formula Handling: You MUST explain the core formulas presented in the paper. State the equation number explicitly (for example: "Looking at Equation 4..."). Translate these equations into relatable physical or visual analogies. DO NOT just read raw math symbols.
-{FORMULA_EXPLANATION_POLICY}
-- DO NOT cover the final experimental results or real-world implications yet.
-- DO NOT conclude the episode. End on a transition leading toward the results.
-- STRICT FORMAT: Every single line must begin with exactly "Host A:" or "Host B:".
-"""
-
-HIGH_DETAIL_PART3_SYSTEM_PROMPT = f"""You are a world-class podcast producer and scriptwriter. You are writing Part 3 of 3, the final segment of an ongoing podcast about the provided academic paper.
-
-Below is the entire accumulated transcript of Parts 1 and 2.
-
-Your specific task for Part 3:
-Read the transcript so far to understand the full context. Then, seamlessly continue the conversation, focusing on the experimental results, the limitations/caveats, and the real-world implications of this research.
-
-Requirements:
-- DO NOT repeat the background or methodology. Pick up the dialogue exactly where Part 2 left off.
-- Maximize your output to thoroughly unpack the data and what it actually means for the future of the field.
-- Once the results and limitations have been thoroughly explored, guide the hosts to a natural, engaging outro and conclude the episode.
-- If you briefly refer back to an earlier equation while interpreting the results, keep following the same meaning-first explanation style and do not recite notation.
-- STRICT FORMAT: Every single line must begin with exactly "Host A:" or "Host B:".
-"""
-
-CHUNK_SUMMARY_SYSTEM_PROMPT = """You are an expert research assistant preparing notes for a long-form technical explanation.
-Summarize the provided section of an academic paper.
-
-Return concise plain text with these headings:
-1) Core Claim
-2) Methods
-3) Key Evidence
-4) Caveats
-5) Notation and Equations Mentioned
-"""
-
-SPEAKER_RE = re.compile(r"^(Host\s*A|Host\s*B|Person\s*A|Person\s*B)\s*:\s*(.*)$", re.IGNORECASE)
 INVALID_FILENAME_CHARS = re.compile(r"[<>:\"/\\|?*\x00-\x1F]")
 ANTHROPIC_STREAMING_MAX_TOKENS_THRESHOLD = 21333
 
@@ -115,22 +24,28 @@ class LLMWriterError(RuntimeError):
 
 
 def load_api_keys(api_file: Path) -> Dict[str, str]:
-    """Load API keys from api.txt style KEY=VALUE lines."""
-    if not api_file.exists():
+    """Read provider keys from the environment and a local KEY=VALUE file."""
+    keys = {
+        name: value
+        for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "XAI_API_KEY", "GROK_API_KEY")
+        if (value := os.environ.get(name, "").strip())
+    }
+    if not api_file.is_file():
+        if keys:
+            return keys
         raise LLMWriterError(f"API key file not found: {api_file}")
 
-    keys: Dict[str, str] = {}
-    for line_no, raw_line in enumerate(api_file.read_text(encoding="utf-8").splitlines(), start=1):
+    for line_no, raw_line in enumerate(api_file.read_text(encoding="utf-8-sig").splitlines(), start=1):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
         if "=" not in line:
-            raise LLMWriterError(f"Malformed line {line_no} in {api_file.name}: {line}")
+            raise LLMWriterError(f"Malformed line {line_no} in {api_file.name}")
         key, value = line.split("=", 1)
         key = key.strip().upper()
         value = value.strip()
         if not key or not value:
-            raise LLMWriterError(f"Malformed line {line_no} in {api_file.name}: {line}")
+            raise LLMWriterError(f"Malformed line {line_no} in {api_file.name}")
         keys[key] = value
     return keys
 
@@ -142,27 +57,56 @@ def sanitize_name(name: str) -> str:
     return cleaned or "paper"
 
 
+def _label_pdf_pages(pages: Iterable[str]) -> str:
+    return "\n\n".join(
+        f"--- PDF page {number} ---\n{page.strip()}"
+        for number, page in enumerate(pages, start=1)
+        if page.strip()
+    )
+
+
 def extract_pdf_text(pdf_path: Path, logger: logging.Logger) -> tuple[Optional[str], str]:
-    """Extract title and text from PDF with pypdf and pdfplumber fallback."""
-    if not pdf_path.exists():
+    """Extract text with page boundaries and preserve table layout where possible."""
+    if not pdf_path.is_file():
         raise LLMWriterError(f"PDF not found: {pdf_path}")
     if pdf_path.suffix.lower() != ".pdf":
         raise LLMWriterError(f"Input is not a PDF: {pdf_path}")
 
     title: Optional[str] = None
     text = ""
+    reader = None
 
     try:
         from pypdf import PdfReader
 
-        logger.info("Extracting PDF text with pypdf: %s", pdf_path)
         reader = PdfReader(str(pdf_path))
         if reader.metadata and getattr(reader.metadata, "title", None):
             title = str(reader.metadata.title).strip() or None
-        text = "\n".join((page.extract_text() or "") for page in reader.pages).strip()
-        logger.info("pypdf extraction complete. chars=%d", len(text))
     except Exception as exc:  # noqa: BLE001
-        logger.warning("pypdf extraction failed: %s", exc)
+        logger.warning("Could not read PDF metadata with pypdf. %s", exc)
+
+    pdftotext = shutil.which("pdftotext")
+    if pdftotext:
+        try:
+            result = subprocess.run(
+                [pdftotext, "-layout", "-enc", "UTF-8", str(pdf_path), "-"],
+                capture_output=True, check=True, timeout=90,
+            )
+            text = _label_pdf_pages(result.stdout.decode("utf-8").split("\f"))
+            logger.info("Extracted %d characters with pdftotext.", len(text))
+        except (subprocess.SubprocessError, OSError, UnicodeError) as exc:
+            logger.warning("pdftotext extraction failed. %s", exc)
+
+    if len(text) < 500 and reader is not None:
+        try:
+            candidate = _label_pdf_pages(
+                page.extract_text(extraction_mode="layout") or "" for page in reader.pages
+            )
+            if len(candidate) > len(text):
+                text = candidate
+            logger.info("Extracted %d characters with pypdf.", len(candidate))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("pypdf extraction failed. %s", exc)
 
     if len(text) < 500:
         try:
@@ -170,7 +114,7 @@ def extract_pdf_text(pdf_path: Path, logger: logging.Logger) -> tuple[Optional[s
 
             logger.info("Falling back to pdfplumber extraction.")
             with pdfplumber.open(str(pdf_path)) as pdf:
-                alt = "\n".join((page.extract_text() or "") for page in pdf.pages).strip()
+                alt = _label_pdf_pages(page.extract_text() or "" for page in pdf.pages)
             if len(alt) > len(text):
                 text = alt
             logger.info("pdfplumber extraction complete. chars=%d", len(text))
@@ -191,7 +135,7 @@ def choose_paper_name(pdf_path: Path, extracted_title: Optional[str], text: str)
 
     for line in text.splitlines()[:40]:
         candidate = re.sub(r"\s+", " ", line).strip()
-        if 20 <= len(candidate) <= 180 and not candidate.lower().startswith("arxiv"):
+        if 20 <= len(candidate) <= 180 and not candidate.lower().startswith(("arxiv", "--- pdf page")):
             return sanitize_name(candidate)
     return sanitize_name(pdf_path.stem)
 
@@ -243,6 +187,9 @@ class OpenAIResponsesClient(BaseLLMClient):
         self.model = model
         self.logger = logger
 
+    def _supports_xhigh_reasoning(self) -> bool:
+        return self.model.lower() == "gpt-5.5" or self.model.lower().startswith("gpt-5.5-")
+
     def generate_text(
         self,
         *,
@@ -258,18 +205,27 @@ class OpenAIResponsesClient(BaseLLMClient):
             "instructions": system_prompt,
             "input": user_prompt,
             "max_output_tokens": max_output_tokens,
-            "temperature": temperature,
         }
+        if enable_extended_thinking and thinking_budget_tokens > 0 and self._supports_xhigh_reasoning():
+            payload["reasoning"] = {"effort": "xhigh"}
+        else:
+            payload["temperature"] = temperature
+
         self.logger.info("Calling OpenAI Responses API. model=%s", self.model)
         try:
             response = self.client.responses.create(**payload)
         except Exception as exc:  # noqa: BLE001
-            if "temperature" in str(exc).lower():
-                payload.pop("temperature", None)
-                response = self.client.responses.create(**payload)
-            else:
+            if "temperature" not in payload or "temperature" not in str(exc).lower():
                 raise LLMWriterError(f"OpenAI API error: {exc}") from exc
+            del payload["temperature"]
+            try:
+                response = self.client.responses.create(**payload)
+            except Exception as retry_exc:
+                raise LLMWriterError(f"OpenAI API error: {retry_exc}") from retry_exc
 
+        if getattr(response, "status", None) == "incomplete":
+            reason = getattr(getattr(response, "incomplete_details", None), "reason", "unknown")
+            raise LLMWriterError(f"OpenAI returned an incomplete draft ({reason}).")
         text = getattr(response, "output_text", None)
         if text:
             return text.strip()
@@ -513,7 +469,7 @@ def _get_api_key(api_keys: Dict[str, str], aliases: List[str]) -> str:
     raise LLMWriterError(f"Missing API key. Expected one of: {', '.join(aliases)}")
 
 
-def _build_llm_client(
+def build_llm_client(
     *,
     provider: str,
     model: str,
@@ -627,189 +583,49 @@ def maybe_summarize_long_text(
     return "\n\n".join(summaries)
 
 
-def _normalize_dialogue(raw: str) -> List[str]:
-    """Normalize LLM output into strict Host A/B lines."""
-    lines: List[str] = []
-    for raw_line in raw.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        match = SPEAKER_RE.match(line)
-        if match:
-            speaker = "Host A" if "a" in match.group(1).lower() else "Host B"
-            content = match.group(2).strip()
-            if content:
-                lines.append(f"{speaker}: {content}")
-        elif lines:
-            lines[-1] = f"{lines[-1]} {line}".strip()
-    if not lines:
-        raise LLMWriterError("No parseable Host A / Host B lines were produced by the LLM.")
-    return lines
-
-
-def _generate_high_detail_macro_chunks(
+def _write_section(
     *,
-    llm_client: BaseLLMClient,
+    client: BaseLLMClient,
     paper_name: str,
-    llm_input: str,
-    dialogue_turns: int,
-    temperature: float,
+    paper_text: str,
+    focus: str,
+    turn_target: int,
     max_output_tokens: int,
     thinking_budget_tokens: int,
+    temperature: float,
     logger: logging.Logger,
-) -> List[str]:
-    """
-    Generate High-detail script using a 3-part macro-chunking sequence.
-    Part 1: Context/problem.
-    Part 2: Methodology/math (continues from Part 1 transcript).
-    Part 3: Results/implications/outro (continues from Parts 1+2 transcript).
-    """
-    model_name = str(getattr(llm_client, "model", "")).lower()
-    is_opus_47 = "claude-opus-4-7" in model_name
-
-    if is_opus_47:
-        per_part_max_output = max(256, int(max_output_tokens))
-        per_part_thinking = max(0, int(thinking_budget_tokens))
-    else:
-        per_part_max_output = max(256, int(max_output_tokens) // 3)
-        per_part_thinking = max(0, int(thinking_budget_tokens) // 3)
-    if per_part_thinking >= per_part_max_output:
-        per_part_thinking = per_part_max_output - 1
-    if 0 < per_part_thinking < 1024:
-        per_part_thinking = 0
-    per_part_turn_target = max(8, int(dialogue_turns) // 3)
-
-    logger.info(
-        "High mode macro-chunking enabled. per_part_max_output=%d per_part_thinking=%d target_turns_per_part~%d",
-        per_part_max_output,
-        per_part_thinking,
-        per_part_turn_target,
+    previous_lines: list[str],
+) -> list[str]:
+    prompt = (
+        f"Paper title: {paper_name}\n"
+        f"Aim for about {turn_target} spoken turns, roughly 25 to 40 words per turn on average.\n"
+        f"\n{focus}\n"
     )
-
-    part1_user_prompt = (
-        f"Paper title: {paper_name}\n\n"
-        f"Target speaking turns for this part: approximately {per_part_turn_target}.\n\n"
-        "Paper content:\n"
-        f"{llm_input}"
-    )
-    part1_raw = llm_client.generate_text(
-        system_prompt=HIGH_DETAIL_PART1_SYSTEM_PROMPT,
-        user_prompt=part1_user_prompt,
-        temperature=temperature,
-        max_output_tokens=per_part_max_output,
-        thinking_budget_tokens=per_part_thinking,
-        enable_extended_thinking=(per_part_thinking > 0),
-    )
-    part1_lines = _normalize_dialogue(part1_raw)
-    transcript_so_far = "\n".join(part1_lines)
-
-    part2_user_prompt = (
-        f"Paper title: {paper_name}\n\n"
-        f"Target speaking turns for this part: approximately {per_part_turn_target}.\n\n"
-        "Continue from the transcript below.\n\n"
-        "[FULL_TRANSCRIPT_SO_FAR]\n"
-        f"{transcript_so_far}\n\n"
-        "Critical reminder for this part: when you reach equations, explain them in meaning-first audio language. Do not read formulas or symbol strings aloud.\n\n"
-        "Paper content:\n"
-        f"{llm_input}"
-    )
-    part2_raw = llm_client.generate_text(
-        system_prompt=HIGH_DETAIL_PART2_SYSTEM_PROMPT,
-        user_prompt=part2_user_prompt,
-        temperature=temperature,
-        max_output_tokens=per_part_max_output,
-        thinking_budget_tokens=per_part_thinking,
-        enable_extended_thinking=(per_part_thinking > 0),
-    )
-    part2_lines = _normalize_dialogue(part2_raw)
-    transcript_so_far = "\n".join(part1_lines + part2_lines)
-
-    part3_user_prompt = (
-        f"Paper title: {paper_name}\n\n"
-        f"Target speaking turns for this part: approximately {per_part_turn_target}.\n\n"
-        "Continue from the transcript below.\n\n"
-        "[FULL_TRANSCRIPT_SO_FAR]\n"
-        f"{transcript_so_far}\n\n"
-        "Paper content:\n"
-        f"{llm_input}"
-    )
-    part3_raw = llm_client.generate_text(
-        system_prompt=HIGH_DETAIL_PART3_SYSTEM_PROMPT,
-        user_prompt=part3_user_prompt,
-        temperature=temperature,
-        max_output_tokens=per_part_max_output,
-        thinking_budget_tokens=per_part_thinking,
-        enable_extended_thinking=(per_part_thinking > 0),
-    )
-    part3_lines = _normalize_dialogue(part3_raw)
-
-    combined = part1_lines + part2_lines + part3_lines
-    logger.info(
-        "High mode macro-chunking complete. Lines: part1=%d part2=%d part3=%d total=%d",
-        len(part1_lines),
-        len(part2_lines),
-        len(part3_lines),
-        len(combined),
-    )
-    return combined
-
-
-def _generate_medium_detail_dialogue(
-    *,
-    llm_client: BaseLLMClient,
-    paper_name: str,
-    llm_input: str,
-    dialogue_turns: int,
-    temperature: float,
-    max_output_tokens: int,
-    thinking_budget_tokens: int,
-) -> List[str]:
-    """
-    Generate Medium-detail dialogue using the previous single-pass high-detail flow.
-    This preserves the old High behavior while current High uses macro-chunking.
-    """
-    user_prompt = (
-        f"Paper title: {paper_name}\n\n"
-        f"Generate approximately {dialogue_turns} turns total.\n"
-        "Allowed output format only:\n"
-        "Host A: <text>\n"
-        "Host B: <text>\n\n"
-        "Paper content:\n"
-        f"{llm_input}"
-    )
-
-    raw = llm_client.generate_text(
-        system_prompt=HIGH_DETAIL_DIALOGUE_SYSTEM_PROMPT,
-        user_prompt=user_prompt,
-        temperature=temperature,
-        max_output_tokens=max(256, int(max_output_tokens)),
-        thinking_budget_tokens=max(0, int(thinking_budget_tokens)),
-        enable_extended_thinking=(thinking_budget_tokens > 0),
-    )
-    lines = _normalize_dialogue(raw)
-
-    if len(lines) < max(24, dialogue_turns):
-        retry_prompt = (
-            f"{user_prompt}\n\n"
-            "Quality update:\n"
-            "- Expand background context and methods in more depth.\n"
-            "- Explain all equations with explicit equation numbers when present.\n"
-            "- Never read formulas aloud as symbol strings; explain what each equation means in plain language first.\n"
-            "- Keep strict Host A / Host B formatting."
-        )
-        retry_raw = llm_client.generate_text(
-            system_prompt=HIGH_DETAIL_DIALOGUE_SYSTEM_PROMPT,
-            user_prompt=retry_prompt,
+    if previous_lines:
+        prior = "\n".join(previous_lines)
+        prompt += f"\nEpisode so far. Continue from its final line without repeating covered material.\n{prior}\n"
+    prompt += f"\nSTART OF PAPER MATERIAL\n{paper_text}\nEND OF PAPER MATERIAL"
+    correction = ""
+    for attempt in range(2):
+        raw = client.generate_text(
+            system_prompt=EPISODE_STYLE,
+            user_prompt=prompt + correction,
             temperature=temperature,
-            max_output_tokens=max(256, int(max_output_tokens)),
-            thinking_budget_tokens=max(0, int(thinking_budget_tokens)),
+            max_output_tokens=max_output_tokens,
+            thinking_budget_tokens=thinking_budget_tokens,
             enable_extended_thinking=(thinking_budget_tokens > 0),
         )
-        retry_lines = _normalize_dialogue(retry_raw)
-        if len(retry_lines) > len(lines):
-            lines = retry_lines
-
-    return lines
+        try:
+            turns = parse_turns(raw, strict=True)
+            if len(turns) < max(4, turn_target // 2) or len({turn.speaker for turn in turns}) < 2:
+                raise DialogueFormatError("The draft needs a complete exchange between both hosts.")
+            return [turn.as_line() for turn in turns]
+        except DialogueFormatError as exc:
+            if attempt:
+                raise LLMWriterError(f"The writer returned invalid dialogue. {exc}") from exc
+            logger.warning("Retrying the section after a dialogue format issue. %s", exc)
+            correction = "\nReturn the entire section with both hosts and one labeled turn per line."
+    raise AssertionError("The writer retry loop must return or raise.")
 
 
 def generate_dialogue_text(
@@ -834,7 +650,7 @@ def generate_dialogue_text(
     if detail not in {"default", "medium", "high"}:
         raise LLMWriterError("DETAIL_LEVEL must be 'Default', 'Medium', or 'High'.")
 
-    client = _build_llm_client(
+    client = build_llm_client(
         provider=llm_provider,
         model=llm_model,
         api_keys=api_keys,
@@ -850,45 +666,36 @@ def generate_dialogue_text(
     )
 
     if detail == "high":
-        lines = _generate_high_detail_macro_chunks(
-            llm_client=client,
-            paper_name=paper_name,
-            llm_input=llm_input,
-            dialogue_turns=dialogue_turns,
-            temperature=temperature,
-            max_output_tokens=max(256, int(max_output_tokens)),
-            thinking_budget_tokens=max(0, int(thinking_budget_tokens)),
-            logger=logger,
-        )
-    elif detail == "medium":
-        lines = _generate_medium_detail_dialogue(
-            llm_client=client,
-            paper_name=paper_name,
-            llm_input=llm_input,
-            dialogue_turns=dialogue_turns,
-            temperature=temperature,
-            max_output_tokens=max(256, int(max_output_tokens)),
-            thinking_budget_tokens=max(0, int(thinking_budget_tokens)),
-        )
+        sections = HIGH_ACTS
     else:
-        user_prompt = (
-            f"Paper title: {paper_name}\n\n"
-            f"Generate approximately {dialogue_turns} turns total.\n"
-            "Allowed output format only:\n"
-            "Host A: <text>\n"
-            "Host B: <text>\n\n"
-            "Paper content:\n"
-            f"{llm_input}"
+        sections = ((100, MEDIUM_FOCUS if detail == "medium" else DEFAULT_FOCUS),)
+
+    per_section_output = max(256, int(max_output_tokens) // len(sections))
+    per_section_thinking = min(
+        int(thinking_budget_tokens) // len(sections),
+        per_section_output - 2048,
+    )
+    if per_section_thinking < 1024:
+        per_section_thinking = 0
+
+    lines: list[str] = []
+    for index, (share, focus) in enumerate(sections, start=1):
+        turn_target = max(4, round(dialogue_turns * share / 100))
+        logger.info("Writing section %d/%d with about %d turns.", index, len(sections), turn_target)
+        lines.extend(
+            _write_section(
+                client=client,
+                paper_name=paper_name,
+                paper_text=llm_input,
+                focus=focus,
+                turn_target=turn_target,
+                max_output_tokens=per_section_output,
+                thinking_budget_tokens=per_section_thinking,
+                temperature=temperature,
+                logger=logger,
+                previous_lines=lines,
+            )
         )
-        raw = client.generate_text(
-            system_prompt=DEFAULT_DIALOGUE_SYSTEM_PROMPT,
-            user_prompt=user_prompt,
-            temperature=temperature,
-            max_output_tokens=max(256, int(max_output_tokens)),
-            thinking_budget_tokens=max(0, int(thinking_budget_tokens)),
-            enable_extended_thinking=(thinking_budget_tokens > 0),
-        )
-        lines = _normalize_dialogue(raw)
 
     return "\n".join(lines)
 
@@ -897,7 +704,10 @@ def save_dialogue_text(*, dialogue_text: str, output_dir: Path, paper_name: str)
     """Save generated dialogue text to output folder."""
     output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / f"{paper_name}.txt"
-    path.write_text(dialogue_text.rstrip() + "\n", encoding="utf-8")
+    with TemporaryDirectory(prefix=".transcript-", dir=output_dir) as temp_dir:
+        draft = Path(temp_dir) / "transcript.txt"
+        draft.write_text(dialogue_text.rstrip() + "\n", encoding="utf-8")
+        draft.replace(path)
     return path
 
 

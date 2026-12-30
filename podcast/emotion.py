@@ -8,7 +8,8 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-SPEAKER_RE = re.compile(r"^(Host\s*A|Host\s*B|Person\s*A|Person\s*B)\s*:\s*(.*)$", re.IGNORECASE)
+from .dialogue import SPEAKER_RE, DialogueFormatError, canonical_speaker, parse_turns
+
 STREAMING_MAX_TOKENS_THRESHOLD = 21333
 
 ALLOWED_INLINE_TAGS = (
@@ -53,6 +54,9 @@ GENERIC_WRAP_TAG_RE = re.compile(r"</?([a-zA-Z-]+)>")
 
 EMOTION_SYSTEM_PROMPT = """You are an audio-tagging assistant for xAI Grok TTS.
 Your job is to add expressive speech tags to an existing two-host transcript.
+Keep a calm, attentive research discussion. Let most turns play naturally without tags.
+Use a brief pause where a difficult idea needs a beat or emphasis on a few words that matter.
+Keep wrapping tags within one sentence. Only use vocal reactions where the dialogue plainly calls for them.
 
 Hard rules:
 - Do not change any spoken words.
@@ -89,32 +93,18 @@ def _get_api_key(api_keys: Dict[str, str], aliases: List[str]) -> str:
     raise EmotionError(f"Missing API key. Expected one of: {', '.join(aliases)}")
 
 
-def _canonical_speaker(raw: str) -> str:
-    return "Host A" if "a" in raw.lower() else "Host B"
-
-
 def _normalize_dialogue_lines(raw_text: str) -> List[str]:
-    lines: List[str] = []
-    for raw_line in raw_text.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        match = SPEAKER_RE.match(line)
-        if match:
-            speaker = _canonical_speaker(match.group(1))
-            content = match.group(2).strip()
-            if content:
-                lines.append(f"{speaker}: {content}")
-        elif lines:
-            lines[-1] = f"{lines[-1]} {line}".strip()
-    return lines
+    try:
+        return [turn.as_line() for turn in parse_turns(raw_text)]
+    except DialogueFormatError:
+        return []
 
 
 def _split_line(line: str) -> Tuple[str, str]:
     match = SPEAKER_RE.match(line.strip())
     if not match:
         raise EmotionError(f"Unparseable dialogue line: {line[:80]}")
-    return _canonical_speaker(match.group(1)), match.group(2).strip()
+    return canonical_speaker(match.group(1)), match.group(2).strip()
 
 
 def _normalize_ws(text: str) -> str:
